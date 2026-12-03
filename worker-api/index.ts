@@ -1,3 +1,4 @@
+import { ROUTE_MAPPING, hourBand } from "./route-mapping";
 import { neon } from "@neondatabase/serverless";
 import crossingCalibration from "../config/crossing-calibration.json";
 import {
@@ -26,7 +27,8 @@ type Env = {
   MONITOR_API_KEY?: string;
   ALLOWED_EMAILS?: string;
   ALLOWED_DOMAINS?: string;
-  GOOGLE_ROUTES_API_KEY?: string;
+  TOMTOM_API_KEY?: string;
+  MAPBOX_TOKEN?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
 };
@@ -115,7 +117,6 @@ type AppSession = {
 
 const SOURCE_URL = "https://api.data.gov.sg/v1/transport/traffic-images";
 const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
-const GOOGLE_ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes";
 type ApproachAnchor = { id: ApproachId; latitude: number; longitude: number };
 type Coordinate = { latitude: number; longitude: number };
 const woodlandsRoutePlans: Record<Direction, { clearance: Coordinate; approaches: ApproachAnchor[] }> = {
@@ -225,11 +226,6 @@ function parseApproachId(value: unknown) {
     .some((approach) => approach.id === value)
     ? value as ApproachId
     : null;
-}
-
-function parseRouteDuration(value: unknown) {
-  const seconds = typeof value === "string" ? Number(value.replace(/s$/, "")) : Number.NaN;
-  return Number.isFinite(seconds) ? Math.max(1, Math.round(seconds / 60)) : null;
 }
 
 function routeCacheKey(latitude: number, longitude: number, direction: Direction) {
@@ -1073,53 +1069,86 @@ async function handleReport(request: Request, env: Env, user: AuthUser | null = 
   }
 }
 
+type Provider = "tomtom" | "mapbox";
+
+function sgtHourNow() {
+  return new Date(Date.now() + 8 * 3_600_000).getUTCHours();
+}
+
+// Map a provider's raw crossing minutes to the Google-equivalent value the
+// calibration was built on (fitted per approach and SGT hour band).
+function mapToGoogleMinutes(provider: Provider, approachId: string, rawMinutes: number) {
+  const bands = ROUTE_MAPPING[provider][approachId];
+  if (!bands) return rawMinutes;
+  const [slope, intercept] = bands[hourBand(sgtHourNow())];
+  return Math.max(1, Math.round(slope * rawMinutes + intercept));
+}
+
+async function fetchProviderRoute(
+  provider: Provider,
+  points: Coordinate[],
+  env: Env,
+): Promise<{ total: number; legs: number[] }> {
+  if (provider === "tomtom") {
+    const path = points.map((p) => `${p.latitude},${p.longitude}`).join(":");
+    const url = `https://api.tomtom.com/routing/1/calculateRoute/${path}/json?traffic=true&travelMode=car&routeType=fastest&key=${encodeURIComponent(env.TOMTOM_API_KEY!)}`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`TomTom routing returned ${response.status}`);
+    const route = (await response.json() as {
+      routes?: Array<{ summary?: { travelTimeInSeconds?: number }; legs?: Array<{ summary?: { travelTimeInSeconds?: number } }> }>;
+    }).routes?.[0];
+    const total = route?.summary?.travelTimeInSeconds;
+    if (typeof total !== "number") throw new Error("TomTom response did not include a travel time");
+    return { total: total / 60, legs: (route?.legs ?? []).map((leg) => (leg.summary?.travelTimeInSeconds ?? NaN) / 60) };
+  }
+  const coords = points.map((p) => `${p.longitude},${p.latitude}`).join(";");
+  const url = `https://api.mapbox.com/directions/v5/mapbox/driving-traffic/${coords}?overview=false&access_token=${encodeURIComponent(env.MAPBOX_TOKEN!)}`;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Mapbox directions returned ${response.status}`);
+  const route = (await response.json() as {
+    routes?: Array<{ duration?: number; legs?: Array<{ duration?: number }> }>;
+  }).routes?.[0];
+  if (typeof route?.duration !== "number") throw new Error("Mapbox response did not include a duration");
+  return { total: route.duration / 60, legs: (route.legs ?? []).map((leg) => (leg.duration ?? NaN) / 60) };
+}
+
+// TomTom is primary; Mapbox is used only when TomTom fails or has no key.
 async function computeApproachRoute(
   origin: Coordinate,
   approach: ApproachAnchor,
   clearance: Coordinate,
-  apiKey: string,
+  env: Env,
   includePreApproach: boolean,
 ): Promise<ApproachRouteOption> {
-  const response = await fetch(GOOGLE_ROUTES_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Goog-Api-Key": apiKey,
-      "X-Goog-FieldMask": "routes.duration,routes.legs.duration",
-    },
-    body: JSON.stringify({
-      origin: { location: { latLng: includePreApproach ? origin : { latitude: approach.latitude, longitude: approach.longitude } } },
-      ...(includePreApproach ? { intermediates: [{ location: { latLng: { latitude: approach.latitude, longitude: approach.longitude } } }] } : {}),
-      destination: { location: { latLng: clearance } },
-      travelMode: "DRIVE",
-      routingPreference: "TRAFFIC_AWARE",
-    }),
-  });
-
-  if (!response.ok) {
-    const errorBody = await response.json().catch(() => null) as { error?: { status?: string; message?: string } } | null;
-    if (response.status === 429 || errorBody?.error?.status === "RESOURCE_EXHAUSTED") {
-      throw new Error("Google route capacity is temporarily exhausted. It resets daily.");
+  const anchor = { latitude: approach.latitude, longitude: approach.longitude };
+  const points = includePreApproach ? [origin, anchor, clearance] : [anchor, clearance];
+  const providers: Provider[] = [];
+  if (env.TOMTOM_API_KEY) providers.push("tomtom");
+  if (env.MAPBOX_TOKEN) providers.push("mapbox");
+  let lastError: unknown = new Error("No routing provider is configured");
+  for (const provider of providers) {
+    try {
+      const raw = await fetchProviderRoute(provider, points, env);
+      const crossingRaw = includePreApproach ? raw.legs[1] : raw.total;
+      const preApproachRaw = includePreApproach ? raw.legs[0] : null;
+      if (!Number.isFinite(crossingRaw) || (includePreApproach && !Number.isFinite(preApproachRaw))) {
+        throw new Error(`${provider} response did not include the required leg durations`);
+      }
+      const crossingMinutes = mapToGoogleMinutes(provider, approach.id, crossingRaw);
+      const preApproachMinutes = includePreApproach ? Math.round(preApproachRaw as number) : null;
+      const totalMinutes = crossingMinutes + (preApproachMinutes ?? 0);
+      return { id: approach.id, preApproachMinutes, crossingMinutes, totalMinutes };
+    } catch (error) {
+      lastError = error;
     }
-    throw new Error(errorBody?.error?.message ?? `Google Routes returned ${response.status}`);
   }
-  const route = (await response.json() as {
-    routes?: Array<{ duration?: string; legs?: Array<{ duration?: string }> }>;
-  }).routes?.[0];
-  const totalMinutes = parseRouteDuration(route?.duration);
-  const preApproachMinutes = includePreApproach ? parseRouteDuration(route?.legs?.[0]?.duration) : null;
-  const crossingMinutes = includePreApproach ? parseRouteDuration(route?.legs?.[1]?.duration) : totalMinutes;
-  if (totalMinutes == null || crossingMinutes == null || (includePreApproach && preApproachMinutes == null)) {
-    throw new Error("Google Routes response did not include the required route duration");
-  }
-
-  return { id: approach.id, preApproachMinutes, crossingMinutes, totalMinutes };
+  throw lastError instanceof Error ? lastError : new Error("Live route times are unavailable");
 }
 
 async function handleApproachOptions(request: Request, env: Env, user: AuthUser | null = null) {
-  if (!env.GOOGLE_ROUTES_API_KEY) {
+  if (!env.TOMTOM_API_KEY && !env.MAPBOX_TOKEN) {
     return json(env, {
-      error: "google_routes_not_configured",
+      error: "routing_not_configured",
       message: "Live location routing is not configured yet.",
     }, { status: 503 });
   }
@@ -1145,7 +1174,7 @@ async function handleApproachOptions(request: Request, env: Env, user: AuthUser 
 
     const plan = woodlandsRoutePlans[direction];
     const rawRoutes = await Promise.all(plan.approaches.map((approach) => (
-      computeApproachRoute({ latitude, longitude }, approach, plan.clearance, env.GOOGLE_ROUTES_API_KEY!, includePreApproach)
+      computeApproachRoute({ latitude, longitude }, approach, plan.clearance, env, includePreApproach)
     )));
     const { routes, calibration } = await calibrateApproachRoutes(rawRoutes, direction, neon(env.DATABASE_URL));
     approachRouteCache.set(key, { expiresAt: Date.now() + 90_000, routes, calibration });
@@ -1153,7 +1182,7 @@ async function handleApproachOptions(request: Request, env: Env, user: AuthUser 
     return json(env, { generatedAt: new Date().toISOString(), cached: false, crossingOnly: !includePreApproach, routes, calibration });
   } catch (error) {
     return json(env, {
-      error: error instanceof Error && error.message.includes("capacity") ? "google_routes_quota_exhausted" : "approach_options_unavailable",
+      error: "approach_options_unavailable",
       message: error instanceof Error ? error.message : "Live total journey times are unavailable right now.",
     }, { status: 503 });
   }
