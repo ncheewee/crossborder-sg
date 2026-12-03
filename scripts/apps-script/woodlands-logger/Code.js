@@ -818,8 +818,9 @@ function mapProviderMinute(provider, index, x, hour) {
 
 function jamSrcLabel(prevSrc) {
   const v = String(prevSrc || '').toLowerCase();
-  if (v.indexOf('tomtom') === 0) return prevSrc.indexOf('+') > 0 ? prevSrc : 'TomTom';
-  if (v.indexOf('mapbox') === 0) return prevSrc;
+  if (v.indexOf('tomtom') !== -1 && v.indexOf('mapbox') !== -1) return 'TomTom+Mapbox';
+  if (v.indexOf('tomtom') !== -1) return 'TomTom';
+  if (v.indexOf('mapbox') !== -1) return 'Mapbox';
   return 'API';
 }
 
@@ -854,7 +855,7 @@ function fetchTomTomJam(probe, key, idx, hour) {
             + encodeURIComponent(probe.from) + ':' + encodeURIComponent(probe.to) + '/json'
             + '?key=' + encodeURIComponent(key)
             + '&traffic=true&routeType=fastest&travelMode=car&computeTravelTimeFor=all'
-            + '&sectionType=traffic&routeRepresentation=polyline&instructionsType=none';
+            + '&sectionType=traffic&routeRepresentation=polyline';
   try {
     const resp = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
     if (resp.getResponseCode() !== 200) {
