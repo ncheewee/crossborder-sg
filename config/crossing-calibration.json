@@ -1,9 +1,9 @@
 {
-  "version": "2026-08-13",
+  "version": "2026-09-23",
   "displayOffsetMinutes": -5,
   "rangeLowFactor": 0.8,
   "rangeHighFactor": 1.2,
-  "minimumMinutes": 5,
+  "minimumMinutes": 15,
   "maximumMinutes": 180,
   "freshCaptureMinutes": 120,
   "biasHoldHours": 3,
@@ -11,14 +11,14 @@
   "directions": {
     "sg-my": {
       "captureKey": "towardsJb",
-      "intercept": 10,
-      "slope": 1.9,
+      "intercept": 8,
+      "slope": 1.5,
       "alpha": 0.25,
       "fallbackBiasMinutes": -35
     },
     "my-sg": {
       "captureKey": "towardsSg",
-      "intercept": 5,
+      "intercept": 2,
       "slope": 1.7,
       "alpha": 0.65,
       "fallbackBiasMinutes": -15
