@@ -12,10 +12,13 @@
  *                        I–K: LTA camera image links — CURRENTLY PAUSED, see
  *                        CAMS_ENABLED. Existing images and links are retained.
  *
- *   Tab "Shadow Fit"     A: slot key | B–H: intercept + slope × GMaps plus the
- *                        Checkpoint.sg-learned bias. Same pink line as the
- *                        Telegram charts and the app listing. Rebuilt from
- *                        GMaps Scraped + Checkpoint.sg on each logHour.
+ *   Tab "Road Minutes"   A: slot key | B–H: Google-equivalent minutes, mapped
+ *                        from the average of TomTom and Mapbox (one provider
+ *                        if the other is missing). This is the live road input.
+ *
+ *   Tab "Crossborder"    A–H: Parameters intercept/slope on Road Minutes.
+ *                        Same checkpoint-style estimate as before, for Telegram
+ *                        and the site. Jam columns stay values, in that row order.
  *
  *   Tab "TomTom API"     A: slot key | B–H: live traffic-aware minutes
  *                        I–O: free-flow minutes (true no-traffic baseline)
@@ -40,21 +43,23 @@
  *      The Mapbox token must have NO URL restrictions — UrlFetchApp sends no
  *      Referer header, so any restriction returns 403.
  *
- *   GOOGLE SOURCE: the Chrome scraper is PRIMARY (free, matches what users see
- *   in the Maps app). GOOGLE_ROUTES_KEY only enables a fallback that fills
- *   routes the scraper missed for the current hour. Leave it unset and nothing
- *   changes except that missed hours stay blank.
+ *   GOOGLE SOURCE: calibration only, inside the monthly free cap.
+ *   Durations run at 08:00, 12:00, 16:00 and 20:00 SGT. Jam probes stay every
+ *   3 hours at :00. November 2026 is blocked. GOOGLE_ROUTES_ENABLED "free"
+ *   or "true" both mean capped. Unlimited mode does not exist. Live crossing
+ *   times come from Road Minutes, not from those Google calls.
  *   3. Run  setupSheets()   — renames Sheet1, creates provider tabs, headers
  *   4. Run  testProviders() — prints all routes from both APIs side by side so
  *                             you can sanity check cross-border routing
  *   5. Run  testRun()       — one full logging cycle, bypasses the time gate
  *   6. Run  setupTrigger()  — installs the 15-minute polling trigger
  *
- * logHour every 15 min: TomTom/Mapbox, Checkpoint if that slot is empty,
- * GMaps Routes only if Mi6/Mac missed this slot. Jam: 3 Routes probes on
- * :00/:30; :15/:45 inherit the last jam-start and scale km/min with GMaps
- * time change. Crossborder rebuilds when something wrote. Ingest writes
- * GMaps times and rebuilds Crossborder, but does not call Routes.
+ * logHour every 15 min: TomTom/Mapbox, one Road Minutes row, Checkpoint if
+ * that slot is empty. Google durations only at 08/12/16/20 while the free cap
+ * has room. A successful duration backfill may refit the map once that day
+ * (80% of the Sep–Oct line, 20% of the new fit). November 2026 does not call
+ * Routes and does not refit. Other jam quarters are guesses. Ingest never
+ * calls Routes.
  *
  * Already ran setup for TomTom only? Just re-run setupSheets() — it is
  * idempotent and will add the Mapbox tab without touching existing data.
@@ -71,17 +76,18 @@ const SHEET_PARAMETERS  = 'Parameters';
 const SHEET_TOMTOM      = 'TomTom API';
 const SHEET_MAPBOX      = 'Mapbox API';
 const SHEET_CHECKPOINT  = 'Checkpoint.sg';
+const SHEET_ROAD        = 'Road Minutes';
 
 // Keep in sync with config/crossing-calibration.json and lib/shadow-fit.js.
 const SHADOW_CALIBRATION = {
   displayOffsetMinutes: -5,
-  minimumMinutes: 5,
+  minimumMinutes: 15,
   maximumMinutes: 180,
   biasHoldHours: 3,
   biasHalfLifeHours: 3,
   directions: {
-    'sg-my': { intercept: 10, slope: 1.9, alpha: 0.25 },
-    'my-sg': { intercept: 5, slope: 1.7, alpha: 0.65 },
+    'sg-my': { intercept: 8, slope: 1.5, alpha: 0.25 },
+    'my-sg': { intercept: 2, slope: 1.7, alpha: 0.65 },
   },
 };
 const CHECKPOINT_API    = 'https://crossborder-sg-api.ncheewee.workers.dev/api/monitor/checkpoint?hours=4';
@@ -111,11 +117,101 @@ const RETENTION_DAYS = 0;
 // exactly one firing per hour qualifies.
 const TARGET_MINUTE = 45;
 
-// Google Routes API runs as a FALLBACK ONLY. The Chrome scraper is primary and
-// writes B–H via doPost around :52. This gate fires later in the hour, checks
-// whether the scraper actually landed, and fills the row only if it did not.
-// Set to 0 to disable the fallback entirely.
+// Google Routes is free-tier only. Published monthly caps are 5,000 Pro and
+// 1,000 Enterprise. These limits sit under the caps so a retry cannot bill.
+// The quota month is Pacific Time, which is when Google resets the cap.
+// November 2026 is closed: those caps were already spent before this counter
+// existed. Duration checks are 08:00, 12:00, 16:00 and 20:00 SGT (28 Pro
+// calls a day). Every third hour keeps jam probes under the Enterprise cap.
 const FALLBACK_MINUTE = 55;
+const ROUTES_PRO_CAP = 4500;
+const ROUTES_ENTERPRISE_CAP = 800;
+
+function routesQuotaMonth() {
+  return Utilities.formatDate(new Date(), 'America/Los_Angeles', 'yyyy-MM');
+}
+
+function routesMode() {
+  const mode = PropertiesService.getScriptProperties().getProperty('GOOGLE_ROUTES_ENABLED') || '';
+  return (mode === 'free' || mode === 'true') ? 'free' : 'off';
+}
+
+function routesSpend(sku) {
+  const props = PropertiesService.getScriptProperties();
+  const month = routesQuotaMonth();
+  const enterprise = sku === 'enterprise';
+  const cap = enterprise ? ROUTES_ENTERPRISE_CAP : ROUTES_PRO_CAP;
+  const prop = enterprise ? 'ROUTES_ENT_USED' : 'ROUTES_PRO_USED';
+  if (props.getProperty('ROUTES_MONTH') !== month) {
+    props.setProperty('ROUTES_MONTH', month);
+    props.setProperty('ROUTES_PRO_USED', '0');
+    props.setProperty('ROUTES_ENT_USED', '0');
+  }
+  const used = Number(props.getProperty(prop) || '0');
+  const base = { used: used, cap: cap, prop: prop, props: props, month: month, sku: sku };
+  if (month === '2026-11') {
+    return Object.assign(base, { allowed: false, reason: 'November 2026 free cap already spent' });
+  }
+  if (!props.getProperty('GOOGLE_ROUTES_KEY')) {
+    return Object.assign(base, { allowed: false, reason: 'no Routes key' });
+  }
+  if (routesMode() !== 'free') {
+    return Object.assign(base, { allowed: false, reason: 'Routes mode is off' });
+  }
+  if (used >= cap) {
+    return Object.assign(base, { allowed: false, reason: 'monthly free cap reached' });
+  }
+  return Object.assign(base, { allowed: true, reason: '' });
+}
+
+function routesCallAllowed(sku) {
+  return routesSpend(sku).allowed;
+}
+
+function routesSpendPublic(sku) {
+  const spend = routesSpend(sku);
+  return {
+    allowed: spend.allowed,
+    reason: spend.reason,
+    used: spend.used,
+    cap: spend.cap,
+    month: spend.month,
+  };
+}
+
+function reserveRoutesCall(sku) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return false;
+  try {
+    const spend = routesSpend(sku);
+    if (!spend.allowed) return false;
+    spend.props.setProperty(spend.prop, String(spend.used + 1));
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function slotHour(slotStr) {
+  return Number(String(slotStr || '').slice(11, 13));
+}
+
+function slotMinute(slotStr) {
+  return Number(String(slotStr || '').slice(-2));
+}
+
+function isFreeDurationSlot(slotStr) {
+  const hour = slotHour(slotStr);
+  return slotMinute(slotStr) === 0 && (hour === 8 || hour === 12 || hour === 16 || hour === 20);
+}
+
+function isFreeJamSlot(slotStr) {
+  return slotMinute(slotStr) === 0 && slotHour(slotStr) % 3 === 0;
+}
+
+function googleRoutesAllowed() {
+  return routesCallAllowed('pro');
+}
 
 // Watchdog: alert if any source has written nothing for this many hours.
 const STALE_HOURS   = 3;
@@ -171,14 +267,18 @@ const JAM_COL_COUNT    = 18;
 const COLOR_JAM_API    = '#0f766e';
 const COLOR_JAM_GUESS  = '#94a3b8';
 
-// Plaza reference for jam length: 0 km when the tail is at the checkpoint.
-const JAM_REF = { lat: 1.443307, lng: 103.767903 };
+// Plaza refs: 0 km when the tail is at that checkpoint. SG-JB uses Woodlands
+// plaza; JB-SG uses the Malaysia-side jam_ref so the queue is not measured
+// from Singapore CIQ.
+const JAM_REF_SG = { lat: 1.443307, lng: 103.767903 };
+const JAM_REF_JB = { lat: 1.465698, lng: 103.768511 };
+const JAM_REF = JAM_REF_SG;
 const JAM_PROBES = [
   // SG-JB jam-start must stay on Woodlands Rd (~103.768). Route C feeds in from
   // Ave 3 to the west; first-SLOW on that feeder is free-flowing in Maps.
-  { key: 'sg_jb', from: '1.429984,103.769289', to: '1.466582,103.768091', kmCol: COL_JAM_SGJB_KM, minCol: COL_JAM_SGJB_MIN, startCol: COL_JAM_SGJB_START, maxLngDelta: 0.0035 },
-  { key: 'sg_jb_c', from: '1.428949,103.761972', to: '1.466582,103.768091', kmCol: COL_JAM_C_KM, minCol: COL_JAM_C_MIN, startCol: COL_JAM_C_START, maxLngDelta: 0.0035 },
-  { key: 'jb_sg_b', from: '1.482406,103.7832', to: '1.4430746,103.7683229', kmCol: COL_JAM_JBSG_KM, minCol: COL_JAM_JBSG_MIN, startCol: COL_JAM_JBSG_START },
+  { key: 'sg_jb', from: '1.429984,103.769289', to: '1.466582,103.768091', kmCol: COL_JAM_SGJB_KM, minCol: COL_JAM_SGJB_MIN, startCol: COL_JAM_SGJB_START, jamRef: JAM_REF_SG, maxLngDelta: 0.0035 },
+  { key: 'sg_jb_c', from: '1.428949,103.761972', to: '1.466582,103.768091', kmCol: COL_JAM_C_KM, minCol: COL_JAM_C_MIN, startCol: COL_JAM_C_START, jamRef: JAM_REF_SG, maxLngDelta: 0.0035 },
+  { key: 'jb_sg_b', from: '1.482406,103.7832', to: '1.4430746,103.7683229', kmCol: COL_JAM_JBSG_KM, minCol: COL_JAM_JBSG_MIN, startCol: COL_JAM_JBSG_START, jamRef: JAM_REF_JB, maxLngDelta: 0.0035 },
 ];
 
 // L on the GMaps tab: one Source label for the whole row — Mi6, Mac, or API.
@@ -210,17 +310,19 @@ function logHour() {
     Logger.log('Checkpoint.sg cleanup — ' + cleanupCheckpointSheet());
   }
 
-  // GMaps first so this slot gets times even if later steps fail.
+  // Calibration only. Crossing times come from Road Minutes, written below.
+  var gmapsResult = '';
   if (!providerSlotFilled(SHEET_GMAPS, quarterStr)) {
     if (routesBackoffActive() && !logHour.force) {
       Logger.log('GMaps fallback backing off 429');
     } else {
-      const gmapsResult = backfillGoogle(quarterStr);
+      gmapsResult = backfillGoogle(quarterStr);
+      PropertiesService.getScriptProperties().setProperty('LAST_GMAPS_RESULT', quarterStr + ' ' + gmapsResult);
       Logger.log('GMaps fallback ' + quarterStr + ' — ' + gmapsResult);
       if (/backfilled |429 after /.test(String(gmapsResult))) wrote = true;
     }
   } else {
-    Logger.log('GMaps fallback — Mi6 already filled ' + quarterStr);
+    Logger.log('GMaps fallback — already filled ' + quarterStr);
   }
 
   if (logHour.force || !checkpointSlotFilled(quarterStr)) {
@@ -246,6 +348,11 @@ function logHour() {
     Logger.log('Slot ' + quarterStr + ' | TomTom/Mapbox already filled');
   }
 
+  const road = writeRoadMinuteSlot(quarterStr);
+  Logger.log('Road minutes — ' + road);
+  if (road.indexOf('created') !== -1) wrote = true;
+  if (road.indexOf('→ row') !== -1) SpreadsheetApp.flush();
+
   if (logHour.force || minute >= 45) {
     Logger.log('Watchdog — ' + watchdog());
   }
@@ -263,6 +370,14 @@ function logHour() {
     Logger.log('Crossborder — ' + rebuildShadowFit());
   } else {
     Logger.log('Crossborder — skipped (nothing new)');
+  }
+
+  if (googleBackfillWrote(gmapsResult)) {
+    try {
+      Logger.log('Road map — ' + maybeCalibrateRoadMap());
+    } catch (calErr) {
+      Logger.log('Road map failed — ' + calErr);
+    }
   }
 }
 
@@ -309,6 +424,26 @@ function doPost(e) {
     }
     if (body.type === 'logger-health') {
       return jsonOut({ ok: true, health: loggerHealth() });
+    }
+    if (body.type === 'stop-routes') {
+      return jsonOut({ ok: true, stopped: stopGoogleRoutes() });
+    }
+    if (body.type === 'set-routes-key') {
+      if (!body.key) return jsonOut({ ok: false, error: 'key required' });
+      const props = PropertiesService.getScriptProperties();
+      props.setProperty('GOOGLE_ROUTES_KEY', String(body.key));
+      props.setProperty('GOOGLE_ROUTES_ENABLED', 'free');
+      return jsonOut({ ok: true, hasKey: true, mode: routesMode(), pro: routesSpendPublic('pro'), enterprise: routesSpendPublic('enterprise') });
+    }
+    if (body.type === 'routes-usage') {
+      return jsonOut({ ok: true, usage: routesUsageByDay(body.from, body.to) });
+    }
+    if (body.type === 'provider-correlation') {
+      return jsonOut({ ok: true, correlation: providerCorrelation(body.from, body.to) });
+    }
+    if (body.type === 'road-rebuild') {
+      const result = rebuildRoadMinutes();
+      return jsonOut({ ok: !result.error, result: result });
     }
     if (body.type === 'log-hour') {
       logHour.force = !!body.force;
@@ -591,6 +726,8 @@ function markRoutesBackoff() {
 }
 
 function backfillGoogle(slotStr) {
+  if (!isFreeDurationSlot(slotStr)) return 'outside free Routes window';
+  if (!routesCallAllowed('pro')) return routesSpend('pro').reason || 'Google Routes free cap reached';
   const key = PropertiesService.getScriptProperties().getProperty('GOOGLE_ROUTES_KEY');
   if (!key) return 'no GOOGLE_ROUTES_KEY — fallback disabled';
   if (routesBackoffActive() && !logHour.force) {
@@ -648,6 +785,7 @@ function backfillGoogle(slotStr) {
 
 /** One Routes API call with 429 retries. Returns { mins, status }. Never throws. */
 function fetchGoogleRoute(route, key) {
+  if (!reserveRoutesCall('pro')) return { mins: 'ERR', status: 0 };
   const from = route.from.split(',').map(Number);
   const to   = route.to.split(',').map(Number);
 
@@ -1216,7 +1354,8 @@ function shadowMinutesForSource(gmapsMinutes, direction, effectiveBias, config) 
     + settings.slope * gmapsMinutes
     + effectiveBias
     + config.displayOffsetMinutes;
-  return Math.round(Math.max(config.minimumMinutes, Math.min(config.maximumMinutes, value)));
+  const floor = Math.max(config.minimumMinutes, gmapsMinutes);
+  return Math.round(Math.max(floor, Math.min(config.maximumMinutes, value)));
 }
 
 function learnShadowBias(state, gmapsMean, checkpointMid, direction, atMs, effectiveBias, config) {
@@ -1280,96 +1419,123 @@ function ensureShadowFitTab(ss) {
   sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
   sh.setFrozenRows(1);
   sh.getRange(1, 1).setNote(
-    'Crossborder — jam-start duration through intercept + slope. '
-    + 'Jam km is the plaza-road queue: contiguous slow/jam reaching 1.443307, 103.767903, '
-    + 'not an earlier feeder slowdown (0 if none).'
+    'A–H are formulas: Road Minutes × Parameters intercept/slope, never below the road minute or minimum_minutes. '
+    + 'Jam km is the plaza-road queue to 1.443307, 103.767903 (0 if none).'
   );
   return sh;
 }
 
-/** Rebuilds the Shadow Fit tab from GMaps Scraped + Checkpoint.sg. Safe to re-run. */
-function rebuildShadowFit() {
+function paramCell(key) {
+  return 'INDEX(Parameters!$B:$B,MATCH("' + key + '",Parameters!$A:$A,0))';
+}
+
+function crossborderTimeFormula(sourceCol, interceptKey, slopeKey, sourceSheet) {
+  const src = "'" + sourceSheet + "'!" + sourceCol + '2:' + sourceCol;
+  const g = 'N(' + src + ')';
+  const raw = paramCell(interceptKey) + '+' + paramCell(slopeKey) + '*' + g;
+  const mn = paramCell('minimum_minutes');
+  const mx = paramCell('maximum_minutes');
+  return '=ARRAYFORMULA(IF(' + src + '="","",IFERROR(ROUND(IF(IF(' + raw + '<' + g + ',' + g + ',' + raw + ')<' + mn + ',' + mn
+    + ',IF(IF(' + raw + '<' + g + ',' + g + ',' + raw + ')>' + mx + ',' + mx + ',IF(' + raw + '<' + g + ',' + g + ',' + raw + ')))),)))';
+}
+
+function installCrossborderTimeFormulas(shadow, sourceSheet, sourceLast) {
+  const a2 = String(shadow.getRange(2, 1).getFormula() || '');
+  const b2 = String(shadow.getRange(2, 2).getFormula() || '');
+  const hasFormula = b2.indexOf('ARRAYFORMULA') !== -1 && b2.indexOf('Parameters') !== -1;
+  if (hasFormula && a2.indexOf("'" + sourceSheet + "'") !== -1) return 'formulas present';
+  const last = Math.max(2, shadow.getLastRow(), sourceLast || 2);
+  shadow.getRange(2, 1, last - 1, 8).clearContent();
+  shadow.getRange(2, 1).setFormula(
+    '=ARRAYFORMULA(IF(\'' + sourceSheet + '\'!A2:A="","",\'' + sourceSheet + '\'!A2:A))'
+  );
+  ['B', 'C', 'D'].forEach(function (col) {
+    shadow.getRange(col + '2').setFormula(crossborderTimeFormula(col, 'sg_jb_intercept_min', 'sg_jb_slope', sourceSheet));
+  });
+  ['E', 'F', 'G', 'H'].forEach(function (col) {
+    shadow.getRange(col + '2').setFormula(crossborderTimeFormula(col, 'jb_sg_intercept_min', 'jb_sg_slope', sourceSheet));
+  });
+  shadow.getRange(2, 2).setNote('ARRAYFORMULA lives in row 2. Click B2 and look at the formula bar — rows below are that formula spilling, so they look like values.');
+  return 'installed time formulas on ' + sourceSheet;
+}
+
+function findDisplayRow(sh, slotStr) {
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return 0;
+  const stamps = sh.getRange(2, COL_TIMESTAMP, lastRow - 1, 1).getDisplayValues();
+  for (var i = stamps.length - 1; i >= 0; i--) {
+    if (String(stamps[i][0]).trim() === slotStr) return i + 2;
+  }
+  return 0;
+}
+
+// Crossborder timestamps are a spill of Road Minutes. The road row is the same
+// index, so a jam write can land before that spill has recalculated.
+function crossborderRowForSlot(slotStr) {
   const ss = SpreadsheetApp.openById(SHEET_ID);
-  const gmaps = ss.getSheetByName(SHEET_GMAPS);
-  const checkpoint = ss.getSheetByName(SHEET_CHECKPOINT);
-  if (!gmaps) return 'GMaps tab missing';
-  if (!checkpoint) return 'Checkpoint.sg tab missing';
+  const shadow = ss.getSheetByName(SHEET_SHADOW);
+  const fromShadow = shadow ? findDisplayRow(shadow, slotStr) : 0;
+  if (fromShadow) return fromShadow;
+  if (PropertiesService.getScriptProperties().getProperty('ROAD_SPINE') !== 'road') return 0;
+  const road = ss.getSheetByName(SHEET_ROAD);
+  return road ? findDisplayRow(road, slotStr) : 0;
+}
+
+/** Jam values only. A–H stay as Road Minutes × Parameters formulas once the spine is on. */
+function rebuildShadowFit(duringRebuild) {
+  if (!duringRebuild && roadRebuildBusy()) return 'paused for road rebuild';
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+  var spine = null;
+  if (duringRebuild) {
+    spine = ss.getSheetByName(SHEET_ROAD);
+    if (!spine || spine.getLastRow() < 500) return 'road rebuild did not land';
+  } else {
+    spine = durationSpineSheet(ss);
+  }
+  if (!spine) return 'duration tab missing';
+  if (!ss.getSheetByName(SHEET_PARAMETERS)) writeParametersSheet();
   const shadow = ensureShadowFitTab(ss);
 
-  const gLast = gmaps.getLastRow();
-  if (gLast < 2) return 'no GMaps rows';
-  const gValues = gmaps.getRange(2, COL_TIMESTAMP, gLast - 1, 8).getDisplayValues();
+  const gLast = spine.getLastRow();
+  if (gLast < 2) return 'no duration rows';
+  // Read jam while column A still has the previous timestamps. Installing the
+  // new formula clears A–H, and a later read would lose the jam map.
   const jamByStamp = readJamByStamp(shadow);
   const jamSrcByStamp = readJamSrcByStamp(shadow);
-  const cpLast = checkpoint.getLastRow();
-  const checkpointByMs = {};
-  if (cpLast >= 2) {
-    const cpValues = checkpoint.getRange(2, COL_TIMESTAMP, cpLast - 1, 7).getDisplayValues();
-    cpValues.forEach(function (row) {
-      const at = sgtStampToMs(row[0]);
-      if (at == null) return;
-      const jb = Number(row[3]);
-      const sg = Number(row[6]);
-      checkpointByMs[at] = {
-        towardsJb: isFinite(jb) && jb > 0 ? jb : null,
-        towardsSg: isFinite(sg) && sg > 0 ? sg : null,
-      };
-    });
-  }
-
+  const formulas = installCrossborderTimeFormulas(shadow, spine.getName(), gLast);
+  const gValues = spine.getRange(2, COL_TIMESTAMP, gLast - 1, 8).getDisplayValues();
   const minutesByStamp = {};
   gValues.forEach(function (row) {
     minutesByStamp[row[0]] = row.slice(1, 8).map(parseGmapsMinutes);
   });
 
-  let sgState = createShadowBiasState();
-  let myState = createShadowBiasState();
-  const out = [];
+  const jamOut = [];
   for (var i = 0; i < gValues.length; i++) {
-    const row = gValues[i];
-    const stamp = row[0];
-    const at = sgtStampToMs(stamp);
-    const minutes = row.slice(1, 8).map(parseGmapsMinutes);
+    const stamp = gValues[i][0];
+    const minutes = minutesByStamp[stamp] || [];
     var jam = (jamByStamp[stamp] || []).slice();
     while (jam.length < JAM_COL_COUNT) jam.push('');
     if (jam.length > JAM_COL_COUNT) jam.length = JAM_COL_COUNT;
     const prevSrc = String(jamSrcByStamp[stamp] || '').toLowerCase();
-    const hadApi = prevSrc === 'api' || (!prevSrc && jamHasMeasured(jam) && isJamProbeSlot(stamp));
     jam = carryJamGuess(jam, stamp, minutes, jamByStamp, minutesByStamp);
-    const jamSrc = jamHasMeasured(jam) ? (hadApi ? 'API' : 'guess') : '';
-    if (at == null) {
-      out.push([stamp, '', '', '', '', '', '', ''].concat(jam).concat([jamSrc]));
-      continue;
+    var jamSrc = '';
+    if (jamHasMeasured(jam)) {
+      jamSrc = !isJamProbeSlot(stamp) || prevSrc === 'guess' ? 'guess' : 'API';
+      // Keep this guess visible to later quarters in the same pass. Without
+      // it, a rebuild only carries two hours past the last saved jam.
+      jamByStamp[stamp] = jam;
     }
-    const sgAb = Number(jam[1]);
-    const sgC = Number(jam[3]);
-    const jbSg = Number(jam[5]);
-    const sgBias = shadowEffectiveBias(sgState, at, SHADOW_CALIBRATION);
-    const myBias = shadowEffectiveBias(myState, at, SHADOW_CALIBRATION);
-    const fitted = minutes.map(function (value, index) {
-      if (value == null) return '';
-      const direction = index < 3 ? 'sg-my' : 'my-sg';
-      return shadowMinutesForSource(value, direction, direction === 'sg-my' ? sgBias : myBias, SHADOW_CALIBRATION);
-    });
-    // Jam-start is the centre of the ribbon. Keep each route's offset so
-    // JB-SG A–D are not flattened to one line.
-    recenterFittedOnJam(fitted, [0, 1], sgAb, sgBias, 'sg-my');
-    recenterFittedOnJam(fitted, [2], sgC, sgBias, 'sg-my');
-    recenterFittedOnJam(fitted, [3, 4, 5, 6], jbSg, myBias, 'my-sg');
-    const cp = checkpointByMs[at] || {};
-    sgState = learnShadowBias(sgState, shadowMeanPositive(minutes.slice(0, 3)), cp.towardsJb, 'sg-my', at, sgBias, SHADOW_CALIBRATION);
-    myState = learnShadowBias(myState, shadowMeanPositive(minutes.slice(3, 7)), cp.towardsSg, 'my-sg', at, myBias, SHADOW_CALIBRATION);
-    out.push([stamp].concat(fitted).concat(jam).concat([jamSrc]));
+    jamOut.push(jam.concat([jamSrc]));
   }
 
-  const outWidth = 8 + JAM_COL_COUNT + 1;
-  shadow.getRange(2, 1, out.length, outWidth).setValues(out);
-  const leftover = shadow.getLastRow() - (out.length + 1);
+  SpreadsheetApp.flush();
+  shadow.getRange(2, COL_JAM_SGJB_KM, jamOut.length, JAM_COL_COUNT + 1).setValues(jamOut);
+  const leftover = shadow.getLastRow() - (jamOut.length + 1);
   if (leftover > 0) {
-    shadow.getRange(out.length + 2, 1, leftover, outWidth).clearContent();
+    shadow.getRange(jamOut.length + 2, COL_JAM_SGJB_KM, leftover, JAM_COL_COUNT + 1).clearContent();
   }
-  paintJamFonts(shadow, out.length + 1);
-  return 'rewrote ' + out.length + ' rows';
+  paintJamFonts(shadow, jamOut.length + 1);
+  return formulas + '; jam ' + jamOut.length + ' rows from ' + spine.getName();
 }
 
 function recenterFittedOnJam(fitted, indexes, jamMin, bias, direction) {
@@ -1532,7 +1698,8 @@ function analyzeJam(routeBody, probe) {
   if (points.length < 2) return { jamKm: 0, jamStartMin: live, live: live, startLat: null, startLng: null };
   const intervals = (route.travelAdvisory && route.travelAdvisory.speedReadingIntervals) || [];
   const speeds = speedsAlong(points, intervals);
-  const cpIdx = nearestIndex(points, JAM_REF);
+  const ref = probe.jamRef || JAM_REF_SG;
+  const cpIdx = nearestIndex(points, ref);
   const maxLngDelta = probe.maxLngDelta;
   const totalKm = alongKm(points, 0, points.length - 1);
   const noJam = function () {
@@ -1542,7 +1709,7 @@ function analyzeJam(routeBody, probe) {
   };
   const onCorridor = function (idx) {
     if (maxLngDelta == null) return true;
-    return Math.abs(points[idx].lng - JAM_REF.lng) <= maxLngDelta;
+    return Math.abs(points[idx].lng - ref.lng) <= maxLngDelta;
   };
 
   // Start of the queue that actually reaches the plaza, not the first slow
@@ -1599,6 +1766,7 @@ function analyzeJam(routeBody, probe) {
 }
 
 function fetchTrafficOnPolyline(fromStr, toStr, key) {
+  if (!reserveRoutesCall('enterprise')) return { status: 0, body: null };
   const from = fromStr.split(',').map(Number);
   const to = toStr.split(',').map(Number);
   const payload = {
@@ -1700,6 +1868,12 @@ function scaleJamCarry(prevJam, prevMinutes, minutes) {
   out[15] = out[0];
   out[16] = out[1];
   out[17] = out[6];
+  out[9] = out[4];
+  out[10] = out[8];
+  out[11] = out[4];
+  out[12] = out[8];
+  out[13] = out[4];
+  out[14] = out[8];
   return out;
 }
 
@@ -1715,6 +1889,7 @@ function lastMeasuredJam(stamp, jamByStamp, maxBack) {
 
 function carryJamGuess(jam, stamp, minutes, jamByStamp, minutesByStamp) {
   if (jamHasMeasured(jam)) return jam;
+  if (isJamProbeSlot(stamp)) return jam;
   const found = lastMeasuredJam(stamp, jamByStamp, 8);
   if (!found) return jam;
   return scaleJamCarry(found.jam, minutesByStamp[found.stamp], minutes);
@@ -1723,28 +1898,36 @@ function carryJamGuess(jam, stamp, minutes, jamByStamp, minutesByStamp) {
 function guessJamLengths(slotStr) {
   const ss = SpreadsheetApp.openById(SHEET_ID);
   const shadow = ensureShadowFitTab(ss);
-  const gmaps = ss.getSheetByName(SHEET_GMAPS);
-  if (!gmaps || gmaps.getLastRow() < 2) return 'guess skipped — no GMaps';
+  const spine = durationSpineSheet(ss);
+  if (!spine || spine.getLastRow() < 2) return 'guess skipped — no duration rows';
   const jamByStamp = readJamByStamp(shadow);
   if (jamHasMeasured(jamByStamp[slotStr])) return 'already filled ' + slotStr;
-  const gLast = gmaps.getLastRow();
-  const gValues = gmaps.getRange(2, COL_TIMESTAMP, gLast - 1, 8).getDisplayValues();
+  const gLast = spine.getLastRow();
+  const gValues = spine.getRange(2, COL_TIMESTAMP, gLast - 1, 8).getDisplayValues();
   const minutesByStamp = {};
   gValues.forEach(function (row) {
     minutesByStamp[row[0]] = row.slice(1, 8).map(parseGmapsMinutes);
   });
   const guessed = carryJamGuess([], slotStr, minutesByStamp[slotStr] || [], jamByStamp, minutesByStamp);
   if (!jamHasMeasured(guessed)) return 'guess skipped — no recent jam';
-  const row = findOrCreateRow(shadow, slotStr);
+  const row = crossborderRowForSlot(slotStr);
+  if (!row) return 'guess skipped — no Crossborder row yet';
   shadow.getRange(row, COL_JAM_SGJB_KM, 1, JAM_COL_COUNT).setValues([guessed]);
   shadow.getRange(row, COL_JAM_SOURCE).setValue('guess');
   copySgJbAJamToB(shadow, row);
+  copyJbSgBJamToACD(shadow, row);
   return 'guessed jam for ' + slotStr;
 }
 
 function fillJamLengths(slotStr) {
   if (!logJamLengths.force && !isJamProbeSlot(slotStr)) {
     return guessJamLengths(slotStr);
+  }
+  if (!logJamLengths.force && !isFreeJamSlot(slotStr)) {
+    return guessJamLengths(slotStr);
+  }
+  if (!routesCallAllowed('enterprise')) {
+    return (routesSpend('enterprise').reason || 'Google Routes free cap reached') + ' — ' + guessJamLengths(slotStr);
   }
   const key = PropertiesService.getScriptProperties().getProperty('GOOGLE_ROUTES_KEY');
   if (!key) return 'no GOOGLE_ROUTES_KEY';
@@ -1755,13 +1938,15 @@ function fillJamLengths(slotStr) {
   }
   const ss = SpreadsheetApp.openById(SHEET_ID);
   const sh = ensureShadowFitTab(ss);
-  const row = findOrCreateRow(sh, slotStr);
+  const row = crossborderRowForSlot(slotStr);
+  if (!row) return 'no Crossborder row yet';
   var missing = 0;
   JAM_PROBES.forEach(function (probe) {
     if (String(sh.getRange(row, probe.kmCol).getDisplayValue() || '').trim() === '') missing += 1;
   });
   if (missing === 0 && !logJamLengths.force) {
     copySgJbAJamToB(sh, row);
+    copyJbSgBJamToACD(sh, row);
     return 'already filled ' + slotStr;
   }
   var hit429 = false;
@@ -1803,7 +1988,7 @@ function fillJamLengths(slotStr) {
     Utilities.sleep(800);
   });
   copySgJbAJamToB(sh, row);
-  sh.getRange(row, COL_TIMESTAMP).setNumberFormat('@').setValue(slotStr);
+  copyJbSgBJamToACD(sh, row);
   if (filled > 0) sh.getRange(row, COL_JAM_SOURCE).setValue('API');
   SpreadsheetApp.flush();
   if (hit429 && filled === 0) return '429 after filling 0/3 — ' + guessJamLengths(slotStr);
@@ -1816,6 +2001,19 @@ function copySgJbAJamToB(sh, row) {
   sh.getRange(row, COL_JAM_SGJB_B_KM).setValue(sh.getRange(row, COL_JAM_SGJB_KM).getValue());
   sh.getRange(row, COL_JAM_SGJB_B_MIN).setValue(sh.getRange(row, COL_JAM_SGJB_MIN).getValue());
   sh.getRange(row, COL_JAM_SGJB_B_START).setValue(sh.getRange(row, COL_JAM_SGJB_START).getValue());
+}
+
+function copyJbSgBJamToACD(sh, row) {
+  const km = sh.getRange(row, COL_JAM_JBSG_KM).getDisplayValue();
+  if (String(km || '').trim() === '') return;
+  const kmVal = sh.getRange(row, COL_JAM_JBSG_KM).getValue();
+  const startVal = sh.getRange(row, COL_JAM_JBSG_START).getValue();
+  sh.getRange(row, COL_JAM_JBSG_A_KM).setValue(kmVal);
+  sh.getRange(row, COL_JAM_JBSG_A_START).setValue(startVal);
+  sh.getRange(row, COL_JAM_JBSG_C_KM).setValue(kmVal);
+  sh.getRange(row, COL_JAM_JBSG_C_START).setValue(startVal);
+  sh.getRange(row, COL_JAM_JBSG_D_KM).setValue(kmVal);
+  sh.getRange(row, COL_JAM_JBSG_D_START).setValue(startVal);
 }
 
 /** Canonical pins and shadow-fit model. Safe to re-run; replaces the tab contents. */
@@ -1835,7 +2033,8 @@ function writeParametersSheet() {
     ['sg_jb_a_origin', '1.429984, 103.769289', 'Closer BTE start so Maps keeps the intended A approach. Shared with B.'],
     ['sg_jb_b_origin', '1.429984, 103.769289', 'Same start as A. Mi6 copies A duration into B.'],
     ['sg_jb_c_origin', '1.428949, 103.761972', 'Closer Woodlands Rd start so Maps keeps the intended C approach'],
-    ['jam_ref', '1.443307, 103.767903', 'Plaza point. Jam km is along-route from first slow/jam to here; 0 if none.'],
+    ['jam_ref', '1.443307, 103.767903', 'SG-JB plaza. Jam km is along-route from first slow/jam to here; 0 if none.'],
+    ['jam_ref_jb', '1.465698, 103.768511', 'JB-SG Malaysia-side plaza. Same walk-back as SG-JB, on the existing AH2 probe (no extra Routes call).'],
     ['crossborder_tab', 'Crossborder', 'Was Shadow Fit / GMaps Adjusted. Crossing minutes plus jam km.'],
     ['', '', ''],
     ['jb_sg_clearance', '1.4430746, 103.7683229', 'Past Singapore CIQ'],
@@ -1897,6 +2096,7 @@ function setupSheets() {
   // Provider tabs — created if missing, headers refreshed, data untouched.
   ensureProviderTab(ss, SHEET_TOMTOM, 'free-flow');
   ensureProviderTab(ss, SHEET_MAPBOX, 'baseline');
+  ensureRoadTab(ss);
 
   ensureShadowFitTab(ss);
   Logger.log('Shadow Fit — ' + rebuildShadowFit());
@@ -1950,10 +2150,639 @@ function loggerHealth() {
       return t.getHandlerFunction() + ':' + t.getEventType();
     }),
     pollMinutes: props.getProperty('LOG_POLL_MINUTES'),
+    routesEnabled: routesMode() === 'free',
+    routesMode: routesMode(),
     hasKey: !!props.getProperty('GOOGLE_ROUTES_KEY'),
+    pro: routesSpendPublic('pro'),
+    enterprise: routesSpendPublic('enterprise'),
+    lastGmapsResult: props.getProperty('LAST_GMAPS_RESULT') || '',
+    durationSlotsSgt: [8, 12, 16, 20],
+    roadSpine: props.getProperty('ROAD_SPINE') || '',
+    roadCalibratedOn: props.getProperty('ROAD_CALIBRATED_ON') || '',
+    roadRebuiltAt: props.getProperty('ROAD_REBUILT_AT') || '',
     backoffUntilSgt: until ? Utilities.formatDate(new Date(until), TZ, 'yyyy-MM-dd HH:mm:ss') : '',
     backoffActive: now < until,
     triggerReinstalled: !hadLog,
+  };
+}
+
+/** Hard stop. Removes the key and keeps the flag off, so an older copy of this script cannot call Routes either. */
+function stopGoogleRoutes() {
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty('GOOGLE_ROUTES_ENABLED', 'false');
+  props.deleteProperty('GOOGLE_ROUTES_KEY');
+  return {
+    routesEnabled: googleRoutesAllowed(),
+    hasKey: !!props.getProperty('GOOGLE_ROUTES_KEY'),
+    nowSgt: Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss'),
+  };
+}
+
+function tallyLabeledDays(stamps, labels, fromDay, toDay) {
+  const days = {};
+  for (var i = 0; i < stamps.length; i++) {
+    const stamp = String(stamps[i][0] || '');
+    if (stamp < fromDay || stamp > toDay + ' 23:59') continue;
+    const day = stamp.slice(0, 10);
+    if (!days[day]) days[day] = {};
+    const label = String((labels[i] && labels[i][0]) || '').trim() || '(blank)';
+    days[day][label] = (days[day][label] || 0) + 1;
+  }
+  return days;
+}
+
+/** Counts GMaps source labels and jam-probe labels. Does not call Routes. */
+function routesUsageByDay(fromDay, toDay) {
+  fromDay = String(fromDay || '2026-11-01');
+  toDay = String(toDay || '2026-11-17');
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+  const props = PropertiesService.getScriptProperties();
+  const out = {
+    routesEnabled: googleRoutesAllowed(),
+    hasKey: !!props.getProperty('GOOGLE_ROUTES_KEY'),
+  };
+  const gmaps = ss.getSheetByName(SHEET_GMAPS);
+  if (gmaps && gmaps.getLastRow() >= 2) {
+    const n = gmaps.getLastRow() - 1;
+    const stamps = gmaps.getRange(2, COL_TIMESTAMP, n, 1).getDisplayValues();
+    const sources = gmaps.getRange(2, COL_GMAPS_SOURCE, n, 1).getDisplayValues();
+    const times = gmaps.getRange(2, COL_ROUTE_1, n, ROUTES.length).getDisplayValues();
+    out.gmapsSource = tallyLabeledDays(stamps, sources, fromDay, toDay);
+    out.gmapsFill = {};
+    for (var i = 0; i < stamps.length; i++) {
+      const stamp = String(stamps[i][0] || '');
+      if (stamp < fromDay || stamp > toDay + ' 23:59') continue;
+      const day = stamp.slice(0, 10);
+      if (!out.gmapsFill[day]) out.gmapsFill[day] = { rows: 0, empty: 0, partial: 0, full: 0 };
+      const filled = times[i].filter(function (v) {
+        return String(v || '').trim() !== '' && String(v) !== 'ERR';
+      }).length;
+      out.gmapsFill[day].rows += 1;
+      if (filled === 0) out.gmapsFill[day].empty += 1;
+      else if (filled < ROUTES.length) out.gmapsFill[day].partial += 1;
+      else out.gmapsFill[day].full += 1;
+    }
+  }
+  const shadow = ss.getSheetByName(SHEET_SHADOW);
+  if (shadow && shadow.getLastRow() >= 2) {
+    const n = shadow.getLastRow() - 1;
+    const stamps = shadow.getRange(2, COL_TIMESTAMP, n, 1).getDisplayValues();
+    const sources = shadow.getRange(2, COL_JAM_SOURCE, n, 1).getDisplayValues();
+    out.jamSource = tallyLabeledDays(stamps, sources, fromDay, toDay);
+  }
+  return out;
+}
+
+function blankFit() {
+  return { n: 0, sx: 0, sy: 0, sxx: 0, syy: 0, sxy: 0, ad: 0 };
+}
+
+function addFit(fit, x, y) {
+  fit.n += 1;
+  fit.sx += x;
+  fit.sy += y;
+  fit.sxx += x * x;
+  fit.syy += y * y;
+  fit.sxy += x * y;
+  fit.ad += Math.abs(x - y);
+}
+
+function finishFit(fit) {
+  if (!fit || fit.n < 8) return { n: fit ? fit.n : 0 };
+  const n = fit.n;
+  const varX = n * fit.sxx - fit.sx * fit.sx;
+  const varY = n * fit.syy - fit.sy * fit.sy;
+  const rDen = Math.sqrt(Math.max(0, varX * varY));
+  const r = rDen ? (n * fit.sxy - fit.sx * fit.sy) / rDen : 0;
+  const slope = varX ? (n * fit.sxy - fit.sx * fit.sy) / varX : 0;
+  const intercept = (fit.sy - slope * fit.sx) / n;
+  const sse = fit.syy + n * intercept * intercept + slope * slope * fit.sxx
+    - 2 * intercept * fit.sy - 2 * slope * fit.sxy + 2 * slope * intercept * fit.sx;
+  return {
+    n: n,
+    r: Math.round(r * 1000) / 1000,
+    slope: Math.round(slope * 1000) / 1000,
+    intercept: Math.round(intercept * 10) / 10,
+    rmse: Math.round(Math.sqrt(Math.max(0, sse) / n) * 10) / 10,
+    rawMae: Math.round((fit.ad / n) * 10) / 10,
+    meanX: Math.round((fit.sx / n) * 10) / 10,
+    meanY: Math.round((fit.sy / n) * 10) / 10,
+  };
+}
+
+function sheetMinutesByStamp(ss, tabName) {
+  const sh = ss.getSheetByName(tabName);
+  const out = {};
+  if (!sh || sh.getLastRow() < 2) return out;
+  const values = sh.getRange(2, 1, sh.getLastRow() - 1, 8).getDisplayValues();
+  values.forEach(function (row) {
+    const stamp = String(row[0] || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(stamp)) return;
+    out[stamp] = row.slice(1, 8).map(parseGmapsMinutes);
+  });
+  return out;
+}
+
+function meanOf(values, indexes) {
+  var sum = 0;
+  var n = 0;
+  indexes.forEach(function (i) {
+    const v = values[i];
+    if (v != null && isFinite(v) && v > 0) { sum += v; n += 1; }
+  });
+  return n ? sum / n : null;
+}
+
+// Sep–Oct 2026 linear map, Google minutes ≈ intercept + slope × provider.
+// "both" is the average of TomTom and Mapbox and is the live choice.
+// Single-provider lines are fallbacks. Do not replace these with a quadratic.
+const ROAD_BASE = {
+  both: [
+    { slope: 1.571, intercept: -0.6 },
+    { slope: 1.573, intercept: -0.6 },
+    { slope: 1.675, intercept: -2.7 },
+    { slope: 1.480, intercept: 3.4 },
+    { slope: 1.510, intercept: 2.2 },
+    { slope: 1.501, intercept: 2.6 },
+    { slope: 1.445, intercept: 4.9 },
+  ],
+  tomtom: [
+    { slope: 1.352, intercept: 0.2 },
+    { slope: 1.353, intercept: 0.2 },
+    { slope: 1.304, intercept: 0.3 },
+    { slope: 1.081, intercept: 7 },
+    { slope: 1.083, intercept: 6.9 },
+    { slope: 1.090, intercept: 6 },
+    { slope: 1.062, intercept: 7.8 },
+  ],
+  mapbox: [
+    { slope: 1.504, intercept: 3.6 },
+    { slope: 1.505, intercept: 3.6 },
+    { slope: 1.709, intercept: 0.8 },
+    { slope: 1.837, intercept: 2.4 },
+    { slope: 1.844, intercept: 0.6 },
+    { slope: 1.867, intercept: 2 },
+    { slope: 1.772, intercept: 4.6 },
+  ],
+};
+
+function roadRebuildBusy() {
+  const raw = Number(PropertiesService.getScriptProperties().getProperty('ROAD_REBUILDING') || '0');
+  return raw > 0 && Date.now() - raw < 10 * 60 * 1000;
+}
+
+function googleBackfillWrote(result) {
+  const match = String(result || '').match(/^(?:backfilled|429 after) (\d+)\//);
+  return !!(match && Number(match[1]) > 0);
+}
+
+function roadCoefs() {
+  const raw = PropertiesService.getScriptProperties().getProperty('ROAD_MAP');
+  if (!raw) return ROAD_BASE;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed.both || parsed.both.length !== 7) return ROAD_BASE;
+    if (!parsed.tomtom || parsed.tomtom.length !== 7) return ROAD_BASE;
+    if (!parsed.mapbox || parsed.mapbox.length !== 7) return ROAD_BASE;
+    return parsed;
+  } catch (e) {
+    return ROAD_BASE;
+  }
+}
+
+function mapRoadMinute(index, tomtom, mapbox, coefs) {
+  const t = typeof tomtom === 'number' && isFinite(tomtom) && tomtom > 0 ? tomtom : null;
+  const m = typeof mapbox === 'number' && isFinite(mapbox) && mapbox > 0 ? mapbox : null;
+  var x = null;
+  var source = '';
+  var fit = null;
+  if (t != null && m != null) {
+    x = (t + m) / 2;
+    source = 'both';
+    fit = coefs.both[index];
+  } else if (t != null) {
+    x = t;
+    source = 'tomtom';
+    fit = coefs.tomtom[index];
+  } else if (m != null) {
+    x = m;
+    source = 'mapbox';
+    fit = coefs.mapbox[index];
+  }
+  if (x == null || !fit || !isFinite(fit.slope) || !isFinite(fit.intercept)) return null;
+  const rounded = Math.round(fit.intercept + fit.slope * x);
+  if (!isFinite(rounded)) return null;
+  return { value: Math.max(1, Math.min(180, rounded)), source: source };
+}
+
+function roadMinuteRow(tomtom, mapbox, coefs) {
+  const minutes = [];
+  const sources = [];
+  for (var i = 0; i < ROUTES.length; i++) {
+    const mapped = mapRoadMinute(i, tomtom ? tomtom[i] : null, mapbox ? mapbox[i] : null, coefs);
+    if (!mapped) {
+      minutes.push('');
+      continue;
+    }
+    minutes.push(mapped.value);
+    sources.push(mapped.source);
+  }
+  var label = '';
+  if (sources.length) {
+    const unique = [];
+    sources.forEach(function (source) {
+      if (unique.indexOf(source) === -1) unique.push(source);
+    });
+    label = unique.length === 1 ? unique[0] : 'mixed';
+  }
+  return { minutes: minutes, label: label, filled: sources.length };
+}
+
+function ensureRoadTab(ss) {
+  var sh = ss.getSheetByName(SHEET_ROAD);
+  if (!sh) {
+    sh = ss.insertSheet(SHEET_ROAD);
+    Logger.log('Created tab "' + SHEET_ROAD + '"');
+  }
+  const headers = ['Timestamp (SGT)']
+    .concat(ROUTES.map(function (route) { return route.name; }))
+    .concat(['Mapped from']);
+  sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+  sh.setFrozenRows(1);
+  sh.getRange(1, 1).setNote(
+    'Google-equivalent minutes. both = Sep–Oct line on the average of TomTom and Mapbox. '
+    + 'tomtom or mapbox is the fallback when one side is missing. '
+    + 'Crossborder still applies the Parameters intercept and slope on top. Not a Routes call.'
+  );
+  return sh;
+}
+
+function durationSpineSheet(ss) {
+  if (PropertiesService.getScriptProperties().getProperty('ROAD_SPINE') === 'road') {
+    const road = ss.getSheetByName(SHEET_ROAD);
+    if (road && road.getLastRow() >= 500) return road;
+  }
+  return ss.getSheetByName(SHEET_GMAPS);
+}
+
+function readProviderSlot(ss, tabName, slotStr) {
+  const sh = ss.getSheetByName(tabName);
+  if (!sh) return null;
+  const row = findDisplayRow(sh, slotStr);
+  if (!row) return null;
+  return sh.getRange(row, COL_ROUTE_1, 1, ROUTES.length).getDisplayValues()[0].map(parseGmapsMinutes);
+}
+
+function writeRoadMinuteSlot(slotStr) {
+  if (roadRebuildBusy()) return 'paused for rebuild';
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+  const built = roadMinuteRow(
+    readProviderSlot(ss, SHEET_TOMTOM, slotStr),
+    readProviderSlot(ss, SHEET_MAPBOX, slotStr),
+    roadCoefs()
+  );
+  if (!built.filled) return 'nothing to map';
+  const sh = ensureRoadTab(ss);
+  const existing = findDisplayRow(sh, slotStr);
+  const row = existing || findOrCreateRow(sh, slotStr);
+  sh.getRange(row, COL_ROUTE_1, 1, ROUTES.length).setValues([built.minutes]);
+  sh.getRange(row, COL_ROUTE_1 + ROUTES.length).setValue(built.label);
+  return (existing ? 'updated ' : 'created ') + built.label + ' → row ' + row;
+}
+
+/** One-shot history. Live logHour only refreshes the current quarter after this. */
+function rebuildRoadMinutes() {
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty('ROAD_REBUILDING', String(Date.now()));
+  try {
+    const ss = SpreadsheetApp.openById(SHEET_ID);
+    const tomtom = sheetMinutesByStamp(ss, SHEET_TOMTOM);
+    const mapbox = sheetMinutesByStamp(ss, SHEET_MAPBOX);
+    const seen = {};
+    Object.keys(tomtom).forEach(function (stamp) { seen[stamp] = true; });
+    Object.keys(mapbox).forEach(function (stamp) { seen[stamp] = true; });
+    const coefs = roadCoefs();
+    const rows = [];
+    Object.keys(seen).sort().forEach(function (stamp) {
+      const built = roadMinuteRow(tomtom[stamp], mapbox[stamp], coefs);
+      if (!built.filled) return;
+      rows.push([stamp].concat(built.minutes).concat([built.label]));
+    });
+    if (rows.length < 500) {
+      return { rows: rows.length, switched: false, error: 'too few mapped rows to switch' };
+    }
+    const sh = ensureRoadTab(ss);
+    const last = sh.getLastRow();
+    if (last > 1) sh.getRange(2, 1, last - 1, 9).clearContent();
+    for (var i = 0; i < rows.length; i += 1500) {
+      const chunk = rows.slice(i, i + 1500);
+      sh.getRange(2 + i, 1, chunk.length, 1).setNumberFormat('@');
+      sh.getRange(2 + i, 1, chunk.length, 9).setValues(chunk);
+    }
+    SpreadsheetApp.flush();
+    const shadowResult = rebuildShadowFit(true);
+    const switched = String(shadowResult).indexOf(SHEET_ROAD) !== -1;
+    if (switched) {
+      props.setProperty('ROAD_SPINE', 'road');
+      props.setProperty('ROAD_REBUILT_AT', Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss'));
+    }
+    const shadow = ss.getSheetByName(SHEET_SHADOW);
+    const lastRow = rows[rows.length - 1];
+    return {
+      rows: rows.length,
+      switched: switched,
+      error: switched ? '' : String(shadowResult),
+      first: rows[0][0],
+      last: lastRow[0],
+      lastMinutes: lastRow.slice(1, 8),
+      lastFrom: lastRow[8],
+      shadow: shadowResult,
+      formulaA: shadow ? String(shadow.getRange(2, 1).getFormula() || '') : '',
+      formulaB: shadow ? String(shadow.getRange(2, 2).getFormula() || '') : '',
+    };
+  } finally {
+    props.deleteProperty('ROAD_REBUILDING');
+  }
+}
+
+function maybeCalibrateRoadMap() {
+  const props = PropertiesService.getScriptProperties();
+  const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  if (props.getProperty('ROAD_CALIBRATED_ON') === today) return 'already calibrated ' + today;
+  if (routesQuotaMonth() === '2026-11') return 'November stays on the Sep–Oct map';
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+  const google = sheetMinutesByStamp(ss, SHEET_GMAPS);
+  const tomtom = sheetMinutesByStamp(ss, SHEET_TOMTOM);
+  const mapbox = sheetMinutesByStamp(ss, SHEET_MAPBOX);
+  const from = Utilities.formatDate(new Date(Date.now() - 21 * 86400000), TZ, 'yyyy-MM-dd');
+  const current = roadCoefs();
+  const next = { both: [], tomtom: [], mapbox: [] };
+  const fitted = [];
+  const families = ['both', 'tomtom', 'mapbox'];
+  for (var i = 0; i < ROUTES.length; i++) {
+    families.forEach(function (family) {
+      const fit = blankFit();
+      Object.keys(google).forEach(function (stamp) {
+        if (stamp < from) return;
+        const g = google[stamp][i];
+        const tRow = tomtom[stamp];
+        const mRow = mapbox[stamp];
+        const t = tRow ? tRow[i] : null;
+        const m = mRow ? mRow[i] : null;
+        var x = null;
+        if (family === 'both') {
+          if (t != null && m != null) x = (t + m) / 2;
+        } else if (family === 'tomtom') {
+          x = t;
+        } else {
+          x = m;
+        }
+        if (x == null || g == null) return;
+        addFit(fit, x, g);
+      });
+      const done = finishFit(fit);
+      const base = ROAD_BASE[family][i];
+      const prev = (current[family] && current[family][i]) || base;
+      if (done.n >= 80 && done.r >= 0.7 && done.slope > 0) {
+        next[family].push({
+          slope: Math.round((0.8 * base.slope + 0.2 * done.slope) * 1000) / 1000,
+          intercept: Math.round((0.8 * base.intercept + 0.2 * done.intercept) * 10) / 10,
+        });
+        fitted.push(family + ' ' + i + ' n=' + done.n + ' r=' + done.r);
+      } else {
+        next[family].push({ slope: prev.slope, intercept: prev.intercept });
+      }
+    });
+  }
+  props.setProperty('ROAD_MAP', JSON.stringify({ both: next.both, tomtom: next.tomtom, mapbox: next.mapbox }));
+  props.setProperty('ROAD_CALIBRATED_ON', today);
+  return 'calibrated ' + today + ' from ' + from + (fitted.length ? ' (' + fitted.join('; ') + ')' : ' (kept previous; fit below the gate)');
+}
+
+/** Google (y) against TomTom and Mapbox (x). Does not call any route API. */
+function providerCorrelation(fromDay, toDay) {
+  fromDay = String(fromDay || '2026-09-01');
+  toDay = String(toDay || '2026-11-17');
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+  const google = sheetMinutesByStamp(ss, SHEET_GMAPS);
+  const tomtom = sheetMinutesByStamp(ss, SHEET_TOMTOM);
+  const mapbox = sheetMinutesByStamp(ss, SHEET_MAPBOX);
+  const sg = [0, 1, 2];
+  const jb = [3, 4, 5, 6];
+  const names = ['all'].concat(ROUTES.map(function (r) { return r.name; }), ['SG-JB mean', 'JB-SG mean']);
+  const bands = ['all', 'google<25', 'google25-45', 'google>45'];
+  const splits = ['all', 'beforeNov', 'november'];
+  const fits = {};
+  function bucket(provider, routeName, band, split) {
+    const key = provider + '|' + routeName + '|' + band + '|' + split;
+    if (!fits[key]) fits[key] = blankFit();
+    return fits[key];
+  }
+  function consider(provider, routeName, x, y, stamp) {
+    if (x == null || y == null) return;
+    const band = y < 25 ? 'google<25' : (y <= 45 ? 'google25-45' : 'google>45');
+    const split = stamp < '2026-11-01' ? 'beforeNov' : 'november';
+    addFit(bucket(provider, routeName, 'all', 'all'), x, y);
+    addFit(bucket(provider, routeName, 'all', split), x, y);
+    addFit(bucket(provider, routeName, band, 'all'), x, y);
+  }
+  Object.keys(google).forEach(function (stamp) {
+    if (stamp < fromDay || stamp > toDay + ' 23:59') return;
+    const g = google[stamp];
+    const t = tomtom[stamp];
+    const m = mapbox[stamp];
+    for (var i = 0; i < ROUTES.length; i++) {
+      if (t) consider('tomtom', ROUTES[i].name, t[i], g[i], stamp);
+      if (m) consider('mapbox', ROUTES[i].name, m[i], g[i], stamp);
+      if (t && m && t[i] != null && m[i] != null && g[i] != null) {
+        consider('both', ROUTES[i].name, (t[i] + m[i]) / 2, g[i], stamp);
+      }
+    }
+    [['SG-JB mean', sg], ['JB-SG mean', jb]].forEach(function (pair) {
+      const gy = meanOf(g, pair[1]);
+      if (t) consider('tomtom', pair[0], meanOf(t, pair[1]), gy, stamp);
+      if (m) consider('mapbox', pair[0], meanOf(m, pair[1]), gy, stamp);
+      if (t && m) {
+        const tx = meanOf(t, pair[1]);
+        const mx = meanOf(m, pair[1]);
+        if (tx != null && mx != null) consider('both', pair[0], (tx + mx) / 2, gy, stamp);
+      }
+    });
+  });
+  const report = {};
+  ['tomtom', 'mapbox', 'both'].forEach(function (provider) {
+    report[provider] = {};
+    names.forEach(function (name) {
+      if (name === 'all') return;
+      report[provider][name] = {};
+      bands.forEach(function (band) {
+        splits.forEach(function (split) {
+          if (band !== 'all' && split !== 'all') return;
+          const fit = fits[provider + '|' + name + '|' + band + '|' + split];
+          if (fit) report[provider][name][band + '/' + split] = finishFit(fit);
+        });
+      });
+    });
+  });
+  var paired = 0;
+  var googleRows = 0;
+  Object.keys(google).forEach(function (stamp) {
+    if (stamp < fromDay || stamp > toDay + ' 23:59') return;
+    googleRows += 1;
+    if (tomtom[stamp] && mapbox[stamp]) paired += 1;
+  });
+  // Score the Sep–Oct line on November, and a quadratic fit, so a high
+  // overall correlation is not mistaken for a good jam-time prediction.
+  const trainCoef = {};
+  ['tomtom', 'mapbox', 'both'].forEach(function (provider) {
+    names.forEach(function (name) {
+      if (name === 'all') return;
+      const fit = fits[provider + '|' + name + '|all|beforeNov'];
+      const done = finishFit(fit || blankFit());
+      if (done.slope != null) trainCoef[provider + '|' + name] = done;
+    });
+  });
+  const quad = {};
+  function quadBucket(key) {
+    if (!quad[key]) quad[key] = { n: 0, sx: 0, sx2: 0, sx3: 0, sx4: 0, sy: 0, sxy: 0, sx2y: 0 };
+    return quad[key];
+  }
+  function addQuad(key, x, y) {
+    const q = quadBucket(key);
+    const x2 = x * x;
+    q.n += 1;
+    q.sx += x; q.sx2 += x2; q.sx3 += x2 * x; q.sx4 += x2 * x2;
+    q.sy += y; q.sxy += x * y; q.sx2y += x2 * y;
+  }
+  function solveQuad(q) {
+    if (!q || q.n < 30) return null;
+    const m = [
+      [q.n, q.sx, q.sx2, q.sy],
+      [q.sx, q.sx2, q.sx3, q.sxy],
+      [q.sx2, q.sx3, q.sx4, q.sx2y],
+    ];
+    for (var col = 0; col < 3; col++) {
+      var pivot = col;
+      for (var r = col + 1; r < 3; r++) if (Math.abs(m[r][col]) > Math.abs(m[pivot][col])) pivot = r;
+      if (Math.abs(m[pivot][col]) < 1e-9) return null;
+      const swap = m[col]; m[col] = m[pivot]; m[pivot] = swap;
+      const div = m[col][col];
+      for (var c = col; c < 4; c++) m[col][c] /= div;
+      for (var r2 = 0; r2 < 3; r2++) {
+        if (r2 === col) continue;
+        const factor = m[r2][col];
+        for (var c2 = col; c2 < 4; c2++) m[r2][c2] -= factor * m[col][c2];
+      }
+    }
+    return { a: m[0][3], b: m[1][3], c: m[2][3] };
+  }
+  Object.keys(google).forEach(function (stamp) {
+    if (stamp < fromDay || stamp >= '2026-11-01' || stamp > toDay + ' 23:59') return;
+    const g = google[stamp];
+    const t = tomtom[stamp];
+    const m = mapbox[stamp];
+    function put(provider, name, x, y) {
+      if (x == null || y == null) return;
+      addQuad(provider + '|' + name, x, y);
+    }
+    for (var i = 0; i < ROUTES.length; i++) {
+      if (t) put('tomtom', ROUTES[i].name, t[i], g[i]);
+      if (m) put('mapbox', ROUTES[i].name, m[i], g[i]);
+      if (t && m && t[i] != null && m[i] != null) put('both', ROUTES[i].name, (t[i] + m[i]) / 2, g[i]);
+    }
+    [['SG-JB mean', sg], ['JB-SG mean', jb]].forEach(function (pair) {
+      const gy = meanOf(g, pair[1]);
+      if (t) put('tomtom', pair[0], meanOf(t, pair[1]), gy);
+      if (m) put('mapbox', pair[0], meanOf(m, pair[1]), gy);
+      if (t && m) {
+        const tx = meanOf(t, pair[1]);
+        const mx = meanOf(m, pair[1]);
+        if (tx != null && mx != null) put('both', pair[0], (tx + mx) / 2, gy);
+      }
+    });
+  });
+  const scored = {};
+  function blankScore() { return { n: 0, ae: 0, se: 0 }; }
+  function addScore(bag, key, err) {
+    if (!bag[key]) bag[key] = blankScore();
+    bag[key].n += 1;
+    bag[key].ae += Math.abs(err);
+    bag[key].se += err * err;
+  }
+  function finishScore(bag) {
+    const out = {};
+    Object.keys(bag).forEach(function (key) {
+      const s = bag[key];
+      out[key] = {
+        n: s.n,
+        mae: s.n ? Math.round((s.ae / s.n) * 10) / 10 : null,
+        rmse: s.n ? Math.round(Math.sqrt(s.se / s.n) * 10) / 10 : null,
+      };
+    });
+    return out;
+  }
+  ['tomtom', 'mapbox', 'both'].forEach(function (provider) {
+    scored[provider] = {};
+    names.forEach(function (name) {
+      if (name === 'all') return;
+      const linear = trainCoef[provider + '|' + name];
+      const curve = solveQuad(quad[provider + '|' + name]);
+      if (!linear && !curve) return;
+      const bag = {};
+      Object.keys(google).forEach(function (stamp) {
+        if (stamp < '2026-11-01' || stamp > toDay + ' 23:59') return;
+        const g = google[stamp];
+        const t = tomtom[stamp];
+        const mb = mapbox[stamp];
+        var x = null;
+        var y = null;
+        if (name === 'SG-JB mean' || name === 'JB-SG mean') {
+          const idx = name === 'SG-JB mean' ? sg : jb;
+          y = meanOf(g, idx);
+          const tx = t ? meanOf(t, idx) : null;
+          const mx = mb ? meanOf(mb, idx) : null;
+          x = provider === 'tomtom' ? tx : provider === 'mapbox' ? mx : (tx != null && mx != null ? (tx + mx) / 2 : null);
+        } else {
+          const i = ROUTES.findIndex(function (r) { return r.name === name; });
+          if (i < 0) return;
+          y = g[i];
+          const tx = t ? t[i] : null;
+          const mx = mb ? mb[i] : null;
+          x = provider === 'tomtom' ? tx : provider === 'mapbox' ? mx : (tx != null && mx != null ? (tx + mx) / 2 : null);
+        }
+        if (x == null || y == null) return;
+        const band = x < 15 ? 'x<15' : (x <= 25 ? 'x15-25' : 'x>25');
+        if (linear) {
+          const err = linear.intercept + linear.slope * x - y;
+          addScore(bag, 'linear/november', err);
+          addScore(bag, 'linear/' + band, err);
+        }
+        if (curve) {
+          const pred = curve.a + curve.b * x + curve.c * x * x;
+          const err = pred - y;
+          addScore(bag, 'quad/november', err);
+          addScore(bag, 'quad/' + band, err);
+        }
+      });
+      scored[provider][name] = {
+        train: linear || null,
+        quad: curve ? {
+          a: Math.round(curve.a * 10) / 10,
+          b: Math.round(curve.b * 1000) / 1000,
+          c: Math.round(curve.c * 10000) / 10000,
+        } : null,
+        november: finishScore(bag),
+      };
+    });
+  });
+  return {
+    from: fromDay,
+    to: toDay,
+    googleRows: googleRows,
+    pairedRows: paired,
+    note: 'y is Google minutes. x is the provider. Linear and quadratic maps are fit on Sep–Oct and scored on November. x-bands are the provider\'s own minutes, not Google\'s.',
+    report: report,
+    scored: scored,
   };
 }
 
