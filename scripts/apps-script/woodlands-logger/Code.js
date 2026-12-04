@@ -112,7 +112,8 @@ const RETENTION_DAYS = 0;
 // exactly one firing per hour qualifies.
 const TARGET_MINUTE = 45;
 
-// Watchdog: alert if any source has written nothing for this many hours.
+// Watchdog: alert if TomTom (the primary source) has written nothing for this
+// many hours. Mapbox is backup-only, so a quiet Mapbox tab is normal.
 const STALE_HOURS   = 3;
 const ALERT_EMAIL   = 'ncheewee@gmail.com';
 // Minimum gap between alert emails, so a long outage sends one message a day
@@ -568,49 +569,111 @@ function collapseGmapsSourceColumns() {
 // ─── Watchdog ──────────────────────────────────────────────────────────────
 
 /**
- * Emails if any source has gone quiet. Exists because a shadowed doPost once
- * silently killed Google collection for a fortnight before anyone noticed —
- * the whole point is that a dead source announces itself rather than being
- * discovered later in the data.
+ * Emails if the live sources have gone quiet. TomTom is the primary feed, so
+ * a stale TomTom tab always alerts. Mapbox is backup-only: a quiet Mapbox tab
+ * is normal, and it only alerts when it was needed as a fallback and also
+ * failed, or when TomTom and Mapbox are both stale. Google / GMaps Scraped
+ * and Checkpoint.sg are not watched (Google was retired; Checkpoint.sg has
+ * been dead since 7 Nov 2026).
  *
  * Throttled via a Script Property so a long outage sends one mail a day.
+ * Pass { dryRun: true } or set watchdog.dryRun to inspect without sending.
  */
-function watchdog() {
+function lastPopulatedStamp(sh) {
+  if (!sh) return { error: 'tab missing' };
+  const last = sh.getLastRow();
+  if (last < 2) return { error: 'no data rows at all' };
+
+  const scan = Math.min(48, last - 1);
+  const vals = sh.getRange(last - scan + 1, COL_TIMESTAMP, scan, 1 + ROUTES.length).getValues();
+  for (var i = vals.length - 1; i >= 0; i--) {
+    const hasData = vals[i].slice(1).some(function (v) {
+      return v !== '' && v !== null && v !== 'ERR';
+    });
+    if (!hasData) continue;
+    const newest = String(vals[i][0]);
+    const m = newest.match(/(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/);
+    if (!m) return { error: 'unparseable timestamp "' + newest + '"' };
+    const ts = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+    return { stamp: newest, ageHours: (Date.now() - ts.getTime()) / 3600000 };
+  }
+  return { error: 'no populated row in the last ' + scan + ' rows' };
+}
+
+function describeStampProblem(name, tab, info) {
+  if (info.error === 'tab missing') return name + ': tab "' + tab + '" is missing';
+  return name + ': ' + info.error;
+}
+
+/** Slots in the last `hours` hours where TomTom was missing a route and Mapbox did not fill it. */
+function mapboxFallbackFailedSlots(ss, hours) {
+  const tt = ss.getSheetByName(SHEET_TOMTOM);
+  const mb = ss.getSheetByName(SHEET_MAPBOX);
+  if (!tt || !mb) return [];
+  const last = tt.getLastRow();
+  if (last < 2) return [];
+  const scan = Math.min(48, last - 1);
+  const vals = tt.getRange(last - scan + 1, COL_TIMESTAMP, scan, 1 + ROUTES.length).getValues();
+  const cutoff = Date.now() - hours * 3600000;
+  const failed = [];
+  for (var i = 0; i < vals.length; i++) {
+    const stamp = String(vals[i][0] || '');
+    const m = stamp.match(/(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/);
+    if (!m) continue;
+    const ts = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+    if (ts.getTime() < cutoff) continue;
+    const missing = [];
+    for (var c = 1; c <= ROUTES.length; c++) {
+      const v = vals[i][c];
+      if (v === '' || v === null || v === 'ERR') missing.push(c);
+    }
+    if (!missing.length) continue;
+    const mbRow = findDisplayRow(mb, stamp);
+    if (!mbRow) { failed.push(stamp); continue; }
+    const mbVals = mb.getRange(mbRow, COL_ROUTE_1, 1, ROUTES.length).getValues()[0];
+    const stillMissing = missing.some(function (c) {
+      const v = mbVals[c - 1];
+      return v === '' || v === null || v === 'ERR';
+    });
+    if (stillMissing) failed.push(stamp);
+  }
+  return failed;
+}
+
+function watchdog(opts) {
+  const dry = !!(opts && opts.dryRun) || !!watchdog.dryRun;
   const ss  = SpreadsheetApp.openById(SHEET_ID);
   const now = Date.now();
   const problems = [];
 
-  [[SHEET_GMAPS, 'Google (scraped)'], [SHEET_TOMTOM, 'TomTom'], [SHEET_MAPBOX, 'Mapbox'], [SHEET_CHECKPOINT, 'Checkpoint.sg']]
-    .forEach(function (pair) {
-      const sh = ss.getSheetByName(pair[0]);
-      if (!sh) { problems.push(pair[1] + ': tab "' + pair[0] + '" is missing'); return; }
+  const tomtom = lastPopulatedStamp(ss.getSheetByName(SHEET_TOMTOM));
+  var tomtomStale = false;
+  if (tomtom.error) {
+    problems.push(describeStampProblem('TomTom', SHEET_TOMTOM, tomtom));
+    tomtomStale = true;
+  } else if (tomtom.ageHours > STALE_HOURS) {
+    problems.push('TomTom: last data ' + tomtom.stamp + ' (' + tomtom.ageHours.toFixed(1) + 'h ago)');
+    tomtomStale = true;
+  }
 
-      const last = sh.getLastRow();
-      if (last < 2) { problems.push(pair[1] + ': no data rows at all'); return; }
-
-      // Walk upward to the most recent row that actually has values in B–H.
-      const scan = Math.min(48, last - 1);
-      const vals = sh.getRange(last - scan + 1, COL_TIMESTAMP, scan, 1 + ROUTES.length).getValues();
-      var newest = null;
-      for (var i = vals.length - 1; i >= 0; i--) {
-        const hasData = vals[i].slice(1).some(function (v) {
-          return v !== '' && v !== null && v !== 'ERR';
-        });
-        if (hasData) { newest = String(vals[i][0]); break; }
-      }
-      if (!newest) { problems.push(pair[1] + ': no populated row in the last ' + scan + ' rows'); return; }
-
-      const m = newest.match(/(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/);
-      if (!m) { problems.push(pair[1] + ': unparseable timestamp "' + newest + '"'); return; }
-
-      const ts  = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
-      const age = (now - ts.getTime()) / 3600000;
-      if (age > STALE_HOURS) {
-        problems.push(pair[1] + ': last data ' + newest + ' (' + age.toFixed(1) + 'h ago)');
-      }
-    });
+  const mapbox = lastPopulatedStamp(ss.getSheetByName(SHEET_MAPBOX));
+  if (tomtomStale) {
+    if (mapbox.error) {
+      problems.push(describeStampProblem('Mapbox (backup)', SHEET_MAPBOX, mapbox));
+    } else if (mapbox.ageHours > STALE_HOURS) {
+      problems.push('Mapbox (backup): last data ' + mapbox.stamp + ' (' + mapbox.ageHours.toFixed(1) + 'h ago)');
+    }
+  } else {
+    const failed = mapboxFallbackFailedSlots(ss, STALE_HOURS);
+    if (failed.length) {
+      problems.push('Mapbox: needed as fallback but failed for ' + failed.length
+        + ' slot(s), last ' + failed[failed.length - 1]);
+    }
+  }
 
   if (!problems.length) return 'all sources fresh';
+
+  if (dry) return 'DRY stale: ' + problems.join('; ');
 
   const props = PropertiesService.getScriptProperties();
   const lastAlert = Number(props.getProperty('LAST_ALERT_MS') || 0);
@@ -625,9 +688,9 @@ function watchdog() {
       + problems.map(function (p) { return '  • ' + p; }).join('\n')
       + '\n\nThreshold: ' + STALE_HOURS + ' hours.\n'
       + 'Sheet: https://docs.google.com/spreadsheets/d/' + SHEET_ID + '/edit\n\n'
-      + 'Google is scraped by a Claude scheduled task and needs both the Mac awake\n'
-      + 'and the Chrome extension connected. TomTom and Mapbox run server-side and\n'
-      + 'should never be stale unless an API key has expired or a quota is exhausted.\n');
+      + 'TomTom is the primary source. Mapbox is only a backup, so a quiet Mapbox\n'
+      + 'tab is expected when TomTom is covering every route. A Mapbox alert means\n'
+      + 'the backup was needed and also failed, or both providers are stale.\n');
     props.setProperty('LAST_ALERT_MS', String(now));
     return 'ALERTED: ' + problems.join('; ');
   } catch (e) {
@@ -635,18 +698,15 @@ function watchdog() {
   }
 }
 
-/** Run by hand to see watchdog status without waiting for the trigger. */
-function testWatchdog() { Logger.log(watchdog()); }
+/** Run by hand to see watchdog status without sending mail. */
+function testWatchdog() {
+  const result = watchdog({ dryRun: true });
+  Logger.log(result);
+  return result;
+}
 
 // ─── Mapbox routing ────────────────────────────────────────────────────────
 
-/**
- * Fetches live and baseline travel times for all 7 routes and writes them to
- * the Mapbox tab. Returns a short status string for the log.
- *
- * Two calls per route (driving-traffic + driving) = 14 calls per 15-min slot
- * ≈ 40,400 a month, about 40% of Mapbox's 100,000/month free tier.
- */
 /**
  * Mapbox is the backup. It is only called for routes where TomTom has no usable
  * minutes for this slot. One driving-traffic call per such route, no baseline.
